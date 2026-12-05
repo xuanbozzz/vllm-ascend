@@ -6,6 +6,7 @@ from dataclasses import dataclass
 class DecodeGroups:
     routes: list[int]
     ends: tuple[int, ...]
+    transfers: tuple
 
 
 def greedy_group_ends(routes, top_k, slots):
@@ -22,37 +23,58 @@ def greedy_group_ends(routes, top_k, slots):
     return ends + [len(routes) // top_k]
 
 
-def _balanced_cut(routes, top_k, capacity, start, original, end):
-    midpoint = (start + end) // 2
-    step = 1 if midpoint < original else -1
-    for cut in range(midpoint, original, step):
-        if (len(set(routes[start * top_k:cut * top_k])) <= capacity
-                and len(set(routes[cut * top_k:end * top_k])) <= capacity):
-            return cut
-    return original
+def plan_transfers(binding, groups):
+    """Place each whole group, breaking farthest-next-use ties by the batch LRC state."""
+    # A group owns all its experts until its computation finishes.
+    uses = {}
+    for group_id, required in reversed(list(enumerate(groups))):
+        for expert in required:
+            uses.setdefault(expert, []).append(group_id)
+    layout = list(binding.slot_to_expert)
+    plans = []
+    scores = {}
+    never = len(groups)
+    policy = binding.lrc_policy
+    def heat(slot):
+        expert = layout[slot]
+        if expert not in scores:
+            scores[expert] = policy._victim_key(expert)
+        return scores[expert]
+    for group_id, required in enumerate(groups):
+        for expert in required:
+            uses[expert].pop()
+        missing = sorted(required.difference(layout))
+        buckets = {}
+        for slot, expert in enumerate(layout):
+            if expert not in required:
+                future = uses.get(expert)
+                distance = future[-1] if future else never
+                buckets.setdefault(distance, []).append(slot)
+        chosen = []
+        for distance in sorted(buckets, reverse=True):
+            remaining = len(missing) - len(chosen)
+            if not remaining:
+                break
+            candidates = buckets[distance]
+            if len(candidates) > remaining:
+                candidates = sorted(candidates, key=heat)[:remaining]
+            chosen.extend(candidates)
+        if len(chosen) != len(missing):
+            raise ValueError("A token group exceeds resident capacity")
+        loads = tuple(zip(missing, chosen))
+        for expert, slot in loads:
+            layout[slot] = expert
+        plans.append((tuple(layout), loads))
+    return tuple(plans)
 
 
 def plan_groups(binding, routes):
     k = binding.top_k
-    ends = greedy_group_ends(routes, k, binding.num_slots)
-    resident = binding.slot_to_expert
-    history = binding.lrc_policy
-    start = 0
-    for group in range(len(ends) - 1):
-        original, end = ends[group:group + 2]
-        balanced = _balanced_cut(routes, k, binding.num_slots, start, original, end)
-        best = None
-        for cut in dict.fromkeys((original, balanced)):
-            first, second = routes[start * k:cut * k], routes[cut * k:end * k]
-            first_set = set(first)
-            policy = history.fork()
-            slots, loads = binding._plan_expert_loads(first_set, first, policy, resident)
-            _, next_loads = binding._plan_expert_loads(set(second), second, policy.fork(), slots)
-            late = sum(slots[slot] in first_set for _, slot in next_loads)
-            key = (len(loads) + late, len(loads) + len(next_loads), abs(cut * 2 - start - end))
-            if best is None or key < best[0]:
-                best = (key, cut, slots, policy)
-        _, chosen, resident, history = best
-        ends[group] = chosen
-        start = chosen
-    return DecodeGroups(routes, tuple(ends))
+    ends = tuple(greedy_group_ends(routes, k, binding.num_slots))
+    starts = (0,) + ends[:-1]
+    sets = [set(routes[a*k:b*k]) for a,b in zip(starts, ends)]
+    transfers = plan_transfers(binding, sets)
+    if len(ends) * binding.num_slots >= binding.num_experts - binding.num_slots:
+        if sum(len(loads) for _, loads in transfers) >= binding.num_experts - binding.num_slots:
+            return None
+    return DecodeGroups(routes, ends, transfers)

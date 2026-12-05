@@ -12,7 +12,7 @@ import torch
 from vllm.logger import logger
 
 from moe_conditional_runtime import ConditionalMoeGraph
-from group_planning import DecodeGroups, plan_groups
+from group_planning import DecodeGroups, plan_groups, plan_transfers
 
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
@@ -241,6 +241,7 @@ class LayerOffloadBinding:
             audit = getattr(manager, "observation_audit", None)
             if audit is not None:
                 audit.enter(self, "eager", routed_ids, meta)
+            self.observe_batch(routed_ids, meta[0])
             selected_expert_ids = set(routed_ids)
             if len(selected_expert_ids) <= self.num_slots:
                 # The blocking route D2H above also fences the previous use of this host map.
@@ -253,10 +254,15 @@ class LayerOffloadBinding:
                 )
             if self.combined_eager and allow_decode_split and manager.lrc_active and self.lrc_policy is not None:
                 if self not in manager.full_pool.owners:
-                    return plan_groups(self, routed_ids)
-                manager.dedup_graph_counts["eager_full_pool_hits"] += 1
+                    grouped = plan_groups(self, routed_ids)
+                    if grouped is not None:
+                        return grouped
+                    manager.dedup_graph_counts["eager_h2d_pool_fallbacks"] += 1
+                else:
+                    manager.dedup_graph_counts["eager_full_pool_hits"] += 1
             if (
-                allow_decode_split
+                not self.combined_eager
+                and allow_decode_split
                 and manager.lrc_active
                 and self.lrc_policy is not None
                 and self not in manager.full_pool.owners
@@ -273,6 +279,13 @@ class LayerOffloadBinding:
             manager.get_comm(self, layer.moe_config, self.num_experts),
         )
 
+    def observe_batch(self, routes, real_rows):
+        if self.manager.lrc_active and self.lrc_policy is not None and real_rows:
+            length = real_rows * self.top_k
+            if length > len(routes):
+                raise ValueError(f"Missing real route rows: {real_rows}, {len(routes)}")
+            self.lrc_policy.observe(routes if length == len(routes) else routes[:length], self.top_k)
+
     def plan_expert_loads(
         self, selected_expert_ids: set[int], routed_ids: list[int] | None = None
     ) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
@@ -288,9 +301,6 @@ class LayerOffloadBinding:
     ) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
         if not self.resident_valid:
             raise RuntimeError(f"Expert residency is invalid for {self.layer_name}")
-        if policy is not None:
-            assert routed_ids is not None
-            policy.observe(routed_ids, self.top_k)
         current = self.slot_to_expert if resident_slots is None else resident_slots
         slot_to_expert = list(current)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
@@ -344,6 +354,7 @@ class LayerOffloadBinding:
             audit = getattr(manager, "observation_audit", None)
             if audit is not None:
                 audit.enter(self, "graph", routed_ids, meta)
+            self.observe_batch(routed_ids, meta[0])
             slot_to_expert, expert_loads = self.plan_expert_loads(set(routed_ids), routed_ids)
             # Report threads have their own current device/stream state.
             torch.npu.set_device(self.device)
@@ -366,7 +377,8 @@ class LayerOffloadBinding:
             raise RuntimeError("Unconsumed expert prefetch")
         selected, routes = self._pending_grouped_graph_routes
         # Plan exactly once, using the serial LRC policy and its original eviction order.
-        slots, loads = self.plan_expert_loads(selected, routes)
+        slots, loads = self._second_transfer or self.plan_expert_loads(selected, routes)
+        self._second_transfer = None
         first_experts = self._prefetch_first_experts
         early, late = [], []
         for load in loads:
@@ -399,6 +411,7 @@ class LayerOffloadBinding:
         total_routes, cut_routes, second = args
         manager = cast(ExpertOffloadManager, self.manager)
         try:
+            first_plan = None
             if second:
                 pending = self._pending_grouped_graph_routes
                 self._pending_grouped_graph_routes = None
@@ -414,6 +427,7 @@ class LayerOffloadBinding:
                 audit = getattr(manager, "observation_audit", None)
                 if audit is not None:
                     audit.enter(self, "graph", routes, meta)
+                self.observe_batch(routes, meta[0])
                 selected = set(routes)
                 if len(selected) <= self.num_slots:
                     manager.dedup_graph_counts["layers_fit"] += 1
@@ -421,6 +435,11 @@ class LayerOffloadBinding:
                     first_routes, second_routes = routes[:cut_routes], routes[cut_routes:]
                     self._pending_grouped_graph_routes = set(second_routes), second_routes
                     routes, selected = first_routes, set(first_routes)
+                    if self.manager.lrc_active and self.lrc_policy is not None:
+                        first_plan, self._second_transfer = plan_transfers(
+                            self, (selected, self._pending_grouped_graph_routes[0]))
+                    else:
+                        first_plan = self._second_transfer = None
                     if self._prefetch_enabled:
                         self._prefetch_first_experts = selected
                     manager.dedup_graph_counts["layers_overflow"] += 1
@@ -437,8 +456,11 @@ class LayerOffloadBinding:
                 # drains it before publishing. With no late copies, fence explicitly.
                 if early_count and not loads:
                     manager.graph_load_stream.synchronize()
+            elif second:
+                slots, loads = self._second_transfer or self.plan_expert_loads(selected, routes)
+                self._second_transfer = None
             else:
-                slots, loads = self.plan_expert_loads(selected, routes)
+                slots, loads = first_plan or self.plan_expert_loads(selected, routes)
             if second and (loads or early_count):
                 manager.dedup_graph_counts["second_group_layers_with_loads"] += 1
                 manager.dedup_graph_counts["second_group_experts_loaded"] += len(loads) + early_count

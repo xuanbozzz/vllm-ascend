@@ -151,16 +151,14 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
             routes = plan.routes[start * binding.top_k:end * binding.top_k]
             groups.append((slice(start, end), routes, set(routes)))
             start = end
-        _, first_routes, first_experts = groups[0]
-        slots, loads = binding.plan_expert_loads(first_experts, first_routes)
+        slots, loads = plan.transfers[0]
         binding.load_resident(slots, loads)
         results = []
         try:
             for index, (rows, _, selected) in enumerate(groups):
                 has_next = index + 1 < len(groups)
                 if has_next:
-                    _, next_routes, next_experts = groups[index + 1]
-                    next_slots, next_loads = binding.plan_expert_loads(next_experts, next_routes)
+                    next_slots, next_loads = plan.transfers[index + 1]
                     early, late = [], []
                     for load in next_loads:
                         (late if slots[load[1]] in selected else early).append(load)

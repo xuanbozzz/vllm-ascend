@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import torch
+from vllm.utils.math_utils import round_up
 
+from .decode_hot_cache import DecodeHotCache
 from .expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
 from .vmm_storage import VMMExpertStorage
 
@@ -40,6 +42,8 @@ def supports_vmm_layers(bindings) -> bool:
 class VMMWeights:
     """Share the first prefill buffer with private resident prefixes."""
 
+    hot_cache: DecodeHotCache | None = None
+
     def __init__(self, manager, layers, *, graph: bool):
         self.manager = manager
         # Prefill alternates buffers starting at 0. Only an even layer count
@@ -65,12 +69,25 @@ class VMMWeights:
                 self.copy_plans[b] = LocalExpertCopyPlan(b.host_store, self.views[b])
                 if i % 4 == 3:
                     torch.npu.empty_cache()
+            # Only the calibrated graph layout has a bounded 144-expert working
+            # set. The first 16 temporary rows may straddle private VMM pages.
+            if (
+                self.last is not None
+                and all((b.num_slots, b.num_experts, b.top_k) == (48, 384, 6) for b in layers)
+                and all(
+                    round_up(48 * size, self.storage.grain) <= 64 * size
+                    for plan in self.copy_plans.values()
+                    for size, _, _ in plan.fields
+                )
+            ):
+                self.hot_cache = DecodeHotCache(self.views, first.num_experts, start=64)
             torch.npu.empty_cache()
         except BaseException:
             self.close()
             raise
 
     def close(self):
+        self.hot_cache = None
         self.copy_plans.clear()
         self.views.clear()
         self.prefill.clear()
@@ -106,14 +123,39 @@ class VMMWeights:
                 b.record_cache_stats(observed, b.slot_to_expert, host_loads, full_pool=True)
                 return
             self.load(
-                b, selected, stream, replay=True, observed=observed, deferred=(routes, n) if defer_observe else None
+                b, selected, stream, rows=rows, observed=observed, deferred=(routes, n) if defer_observe else None
             )
 
-    def load(self, b, selected, stream, *, replay=False, observed=None, deferred=None):
+    def invalidate_tail(self):
+        if self.hot_cache is not None:
+            self.hot_cache.clear()
+
+    def load(self, b, selected, stream, *, rows=0, observed=None, deferred=None):
         """Eager copies, remap and GMM share one stream. Only callbacks need a fence."""
-        slots, fill, borrowed = self.plan(b, selected)
-        if borrowed:
+        if self.hot_cache is not None and rows in (6, 12, 24) and len(selected) <= 144:
+            borrowed, fill, demotions, hits = self.hot_cache.plan(b, selected, rows)
+            current = list(b.slot_to_expert)
+            for expert, slot in fill:
+                current[slot] = expert
+            slots = tuple(current)
+        else:
+            self.invalidate_tail()
+            slots, fill, borrowed = self.plan(b, selected)
+            demotions, hits = [], []
+        if borrowed or demotions:
             self.manager.full_pool.owners[0] = None
+        if demotions:
+            # Preserve victims before their resident rows are overwritten.
+            TorchExpertTransfer.copy_experts(
+                b.adapter,
+                b.host_store,
+                self.views[b],
+                (),
+                b.device,
+                resident_weights=b.resident,
+                resident_loads=demotions,
+                stream=stream,
+            )
         # Start the borrowed copies while the host prepares the resident descriptors.
         for loads in (borrowed, fill):
             if not loads:
@@ -130,11 +172,11 @@ class VMMWeights:
         if deferred is not None:
             # Both batches are enqueued. Observe while DMA is running.
             observed = self._observe(b, *deferred)
-        if replay and (borrowed or fill):
+        if rows and (borrowed or fill):
             stream.synchronize()
-        b.record_cache_stats(observed if replay else selected, b.slot_to_expert, len(borrowed) + len(fill))
+        b.record_cache_stats(observed if rows else selected, b.slot_to_expert, len(borrowed) + len(fill))
         b.slot_to_expert = slots
-        b.mapping.update(slots + tuple(e for e, _ in borrowed))
+        b.mapping.update(slots, borrowed, hits)
 
     @staticmethod
     def plan(b, selected):

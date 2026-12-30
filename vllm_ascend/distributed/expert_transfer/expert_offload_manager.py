@@ -288,6 +288,9 @@ class LayerOffloadBinding:
                 if len(selected) <= self.num_slots:
                     # Route D2H fences the previous use of the pinned host map.
                     slots, loads = self.plan_expert_loads(selected)
+                    if loads and manager.vmm is not None:
+                        # Eager admission can make a shared expert resident.
+                        manager.vmm.invalidate_tail()
                     self.load_resident(slots, loads)
                     self.record_cache_stats(observed, previous, len(loads))
                     return (
@@ -524,6 +527,9 @@ class FullExpertPool:
     def _load(self, binding, slot, *, stream=None) -> int:
         if self.owners[slot] is binding:
             return 0
+        if slot == 0 and binding.manager.vmm is not None:
+            # Prefill and prefetch both overwrite the shared VMM tail.
+            binding.manager.vmm.invalidate_tail()
         resident_ids = set(binding.slot_to_expert)
         host_loads = tuple(
             (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids

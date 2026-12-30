@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from random import Random
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
+from vllm_ascend.distributed.expert_transfer.decode_hot_cache import DecodeHotCache
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
 from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMWeights, supports_vmm_layers
 
@@ -127,6 +129,54 @@ def test_replay_admits_hot_misses_and_reuses_resident_hits(borrow_layers):
     manager.vmm.update(target, 2)
     assert target.mapping.remap(ids[:4]).tolist() == [1, 0, 0, 1]
     manager.graph_load_stream.synchronize.assert_called_once()
+
+
+def test_hot_hits_read_in_place_until_prefill(borrow_layers):
+    manager, first, second, target, _ = borrow_layers
+    vmm = manager.vmm
+    cache = vmm.hot_cache = DecodeHotCache([target], 6, start=3)
+    stream = manager.graph_load_stream
+    # Age resident 1 until its first eviction is worth preserving.
+    for selected in ({0, 1, 2}, {0, 2}, {0, 2, 4}):
+        vmm.load(target, selected, stream, rows=24)
+    assert target.slot_to_expert == (0, 4)
+    assert manager.full_pool.owners == [None, second]
+    stream.reset_mock()
+    vmm.load(target, {1, 2, 4}, stream, rows=6)
+    stream.synchronize.assert_not_called()
+    ids = torch.tensor([1, 2, 4])
+    mapped = target.mapping.remap(ids)
+    assert mapped.tolist() == [4, 3, 1]
+    for name, tensor in vmm.views[target].items():
+        torch.testing.assert_close(tensor.float()[mapped], manager.full_pool.buffers[1][name].float()[ids])
+    manager.full_pool.load_layer(first)
+    assert not cache.positions
+    vmm.load(target, {1, 2, 4}, stream, rows=6)
+    stream.synchronize.assert_called_once()
+
+
+def test_hot_scratch_never_overwrites_active_experts():
+    rng = Random(614)
+    layers = [Mock(slot_to_expert=tuple(range(48))) for _ in range(6)]
+    cache = DecodeHotCache(layers, 384, start=64)
+    memory = [(-1, -1)] * 384
+    overflow = False
+    for _ in range(20):
+        for index, layer in enumerate(layers):
+            selected = set(rng.sample(range(384), 144))
+            memory[:48] = [(index, e) for e in layer.slot_to_expert]
+            plan = cache.plan(layer, selected, 24)
+            for source, dest in plan.demotions:
+                memory[dest] = memory[source]
+            for expert, slot in plan.loads + plan.fills:
+                memory[slot] = (index, expert)
+                overflow |= slot >= 64 and slot in cache.free
+            layer.slot_to_expert = tuple(e for _, e in memory[:48])
+            mapping = {e: i for i, e in enumerate(layer.slot_to_expert)}
+            mapping.update(plan.loads + plan.hits)
+            assert all(memory[mapping[e]] == (index, e) for e in selected)
+            assert all(memory[j] == divmod(key, 384) for key, j in cache.positions.items())
+    assert overflow
 
 
 def test_full_buffer_keeps_last_layer_across_replays(borrow_layers, monkeypatch):

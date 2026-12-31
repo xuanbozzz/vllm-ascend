@@ -4,7 +4,8 @@ from heapq import heapify, heappop, heappush
 
 
 class Pool:
-    def __init__(self, bs, beta):
+    def __init__(self, bs, beta, share_last=False):
+        self.share_last = share_last
         self.beta = beta
         self.scale = 1.0
         self.scores = [[0.0] * 384 for _ in bs]
@@ -14,10 +15,13 @@ class Pool:
         self.failed = False
         self.prefill()
 
+    def private(self, j):
+        return 384 <= j < 384 + self.capacity
+
     def transfers(self):
         # Stable order: score first, then keep residents, then smaller global ID.
-        incoming = sorted(((-self.cur[k], k, j) for k, j in self.pos.items() if j < 384))
-        victims = sorted(((self.cur[k], -k, j) for k, j in self.pos.items() if j >= 384))
+        incoming = sorted(((-self.cur[k], k, j) for k, j in self.pos.items() if not self.private(j)))
+        victims = sorted(((self.cur[k], -k, j) for k, j in self.pos.items() if self.private(j)))
         moves = []
         for (neg, k, src), (cold, key, dst) in zip(incoming, victims):
             if -neg <= cold:
@@ -30,7 +34,7 @@ class Pool:
             raise RuntimeError("incomplete cache transfer; reinitialize")
         if once and not self.dirty:
             return None
-        survivors = {k: v for k, v in self.pos.items() if v >= 384}
+        survivors = {k: v for k, v in self.pos.items() if self.private(v)}
         moves = self.transfers() if keep and len(self.pos) > self.capacity else []
         for k, src, victim, dst in moves:
             old = survivors.pop(victim)
@@ -43,7 +47,9 @@ class Pool:
             copy(moves)
         self.pos = survivors
         self.cur = {k: self.scores[k // 384][k % 384] for k in self.pos}
-        self.free = list(range(383, 15, -1))
+        end = 384 + self.capacity
+        self.free = list(range(end + 383, end - 1, -1)) if self.share_last else []
+        self.free.extend(range(383, 15, -1))
         self.heap = [(v, k) for k, v in self.cur.items()]
         heapify(self.heap)
         self.dirty = False

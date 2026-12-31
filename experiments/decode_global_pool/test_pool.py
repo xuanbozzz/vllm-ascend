@@ -54,6 +54,42 @@ class Tests(unittest.TestCase):
                     self.assertEqual(a.pos, p.pos)
                     self.check(h, ph)
 
+    def test_both_buffers(self):
+        for keep in (False, True):
+            self.check_both_buffers(keep)
+
+    def check_both_buffers(self, keep):
+        p = Pool(bs, 0.95, True)
+        rng = random.Random(1231)
+        ph = {j: k for k, j in p.pos.items()}
+
+        def transfer(moves):
+            for k, src, victim, dst in moves:
+                assert not p.private(src) and p.private(dst)
+                assert ph[src] == k and ph[dst] == victim
+                ph[dst] = k
+
+        for rep in range(4):
+            self.assertEqual(len(p.free), 752)
+            self.assertEqual(len(p.pos), 1920)
+            for _ in range(12):
+                for i in range(40):
+                    active = set(rng.sample(range(384), rng.choice([6, 72, 144])))
+                    loads, m = p.plan(i, active)
+                    for e, j in loads:
+                        self.assertTrue(0 <= j < 2688)
+                        ph[j] = 384 * i + e
+                    self.assertEqual(set(m), active)
+                    self.assertEqual(len(set(m.values())), len(active))
+                    self.assertTrue(all(ph[j] == 384 * i + e for e, j in m.items()))
+            self.assertEqual(set(p.pos.values()), set(range(16, 2688)))
+            self.assertTrue(any(k // 384 == 39 for k in p.pos))
+            p.prefill(True, keep, transfer)
+            self.assertEqual(set(p.pos.values()), set(range(384, 2304)))
+            self.assertTrue(all(ph[j] == k for k, j in p.pos.items()))
+            self.assertIsNone(p.prefill(True, keep, transfer))
+            ph = {j: k for j, k in ph.items() if p.private(j)}
+
     def test_failure(self):
         p = Pool(bs, 0.95)
         p.plan(0, {52})

@@ -95,8 +95,9 @@ class VMMWeights:
         selected = set().union(*routes)
         # Borrow admission uses the history through the preceding replay. Fit
         # still observes first because its victim selection uses this batch.
-        global_only = getattr(self, "global_only", False) and b is not self.last
-        defer_observe = n and not global_only and b is not self.last and len(selected) > b.num_slots
+        fixed_last = b is self.last and not getattr(self, "share_last", False)
+        global_only = getattr(self, "global_only", False) and not fixed_last
+        defer_observe = n and not global_only and not fixed_last and len(selected) > b.num_slots
         if global_only:
             # Padded rows execute but only real rows count as observed routes.
             observed = (selected if n == rows else set().union(*routes[:n])) if n else None
@@ -105,7 +106,7 @@ class VMMWeights:
         torch.npu.set_device(b.device)
         stream = self.manager.graph_load_stream
         with torch.npu.stream(stream):
-            if b is self.last:
+            if fixed_last:
                 # The fixed final layer always reads the second full buffer.
                 # Keep the Prefill hit, including during repeated Decode steps.
                 host_loads = pool._load(b, 1, stream=stream)

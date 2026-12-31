@@ -41,7 +41,8 @@ def send(d, s, n, direction, st):
 class Live:
     def __init__(self, m):
         self.m = m
-        self.versions = {}
+        self.capture_key = None
+        self.share_last = False
         self.cap = False
         self.current = "A"
         self.mode = "A"
@@ -68,10 +69,11 @@ class Live:
                 assert b.host_store.prepared[n].expert_bytes == size
                 assert b.resident[n].untyped_storage().nbytes() == 48 * size
                 addrs.extend(b.resident[n].data_ptr() + j * size for j in range(48))
+            addrs.extend(self.fp.buffers[1][n].data_ptr() + j * size for j in range(384))
             for b in self.bs[:-1]:
                 # Temporary rows can straddle a private page in each VMM view.
                 addrs.extend(self.v.views[b][n].data_ptr() + j * size for j in range(48, 64))
-            assert len(addrs) == 2928 and len(set(addrs[:2304])) == 2304
+            assert len(addrs) == 3312 and len(set(addrs[:2688])) == 2688
             self.directory.append(addrs)
             self.tables.append(torch.tensor(addrs, dtype=torch.int64, device=self.dev))
         self.full_dst = {}
@@ -82,16 +84,18 @@ class Live:
             plan = LocalExpertCopyPlan(b.host_store, b.resident)
             fields = dict(zip(b.resident, plan.fields))
             self.sources[b] = [fields[n][2] for n in names]
-            if b is self.v.last:
-                continue
             h = torch.zeros(384, dtype=torch.int32, pin_memory=True)
             d = torch.zeros(384, dtype=torch.int32, device=self.dev)
             lut = np.arange(384, dtype=np.int32)
             lut[:48] = np.arange(384 + 48 * i, 384 + 48 * (i + 1))
-            lut[48:64] = np.arange(2304 + 16 * i, 2304 + 16 * (i + 1))
+            if b is not self.v.last:
+                lut[48:64] = np.arange(2688 + 16 * i, 2688 + 16 * (i + 1))
             self.maps[b] = (h, d, h.numpy(), lut)
-            self.base_ptrs[self.v.views[b]["w13_weight"].data_ptr()] = (b, 0)
-            self.base_ptrs[self.v.views[b]["w2_weight"].data_ptr()] = (b, 1)
+            view = self.fp.buffers[1] if b is self.v.last else self.v.views[b]
+            self.base_ptrs[view["w13_weight"].data_ptr()] = (b, 0)
+            self.base_ptrs[view["w2_weight"].data_ptr()] = (b, 1)
+            if b is self.v.last:
+                continue
             old = b.mapping.remap
 
             def remap(topk_ids, h=h, d=d, original=old):
@@ -136,6 +140,13 @@ class Live:
         if pair is None:
             return self.oldop(*args, **kw)
         b, j = pair
+        if b is self.v.last:
+            if self.capture_key == "B":
+                return self.oldop(*args, **kw)
+            # The last layer already uses logical IDs and bypasses remap().
+            if j == 0:
+                h, d, _, _ = self.maps[b]
+                d.copy_(h, non_blocking=True)
         a = kw["x"][0]
         scale = kw["per_token_scale"][0]
         counts = kw["group_list"]
@@ -167,9 +178,20 @@ class Live:
         self.calls[j] += 1
         return [out]
 
+    def graph_key(self):
+        if self.capture_key:
+            return self.capture_key
+        if self.mode == "A":
+            return "A"
+        return "P" if self.share_last else "B"
+
     def configure(self, tag):
         cfg = json.loads((root / "variant.json").read_text())
         self.v.global_only = self.mode == "C" and cfg["skip"]
+        self.share_last = self.mode == "C" and cfg["share_last"]
+        self.v.share_last = self.share_last
+        if self.pool is not None:
+            assert self.pool.share_last == self.share_last
         self.once = cfg["once"]
         self.keep = cfg["keep"]
         assert self.once or not self.keep
@@ -276,6 +298,8 @@ class Live:
                 st.synchronize()
                 if self.memcmp(self.buf.data_ptr(), self.sources[b][k][e], size):
                     raise RuntimeError(f"bad contents layer={self.ids[b]} expert={e} slot={j} field={k}")
+            if j >= 2304:
+                self.v.probe.stats["checked_buffer1"] += 1
             self.checked += 1
         self.v.probe.stats["checked"] = self.checked
 
@@ -298,6 +322,8 @@ class Live:
         if self.profile:
             t1 = time.perf_counter_ns()
         self.fp.owners[0] = None
+        if self.share_last:
+            self.fp.owners[1] = None
         for k, size in enumerate(sizes):
             src, dst = self.sources[b][k], self.directory[k]
             for e, j in misses:
@@ -318,7 +344,8 @@ class Live:
             self.send_ns = t2 - t1
             self.wait_ns = time.perf_counter_ns() - t3
         if self.verify:
-            self.verify_rows(b, selected, [e for e, j in misses], stream)
+            loaded = [e for e, j in misses]
+            self.verify_rows(b, selected, loaded, stream)
         pr.stats["global_hits"] += len(selected) - len(misses)
         pr.stats["global_active"] += len(selected)
         pr.stats["global_cache"] = len(self.pool.pos)
@@ -343,7 +370,7 @@ class Live:
         if self.fp.has_prefill:
             self.v.probe.stats["p_h2d"] += len(missing)
             self.v.probe.stats["p_d2d"] += len(hits)
-        assert all(j >= 384 for _, j in hits)
+        assert all(self.pool.private(j) for _, j in hits)
         for k, size in enumerate(sizes):
             src = self.sources[b][k]
             dst = self.full_dst[slot][k]
@@ -387,29 +414,32 @@ class Live:
             result = original(*a, **kw)
             torch.npu.synchronize(self.dev)
             save("A")
-            gm.graphs = {}
-            gm._graphs_captured = False
-            ag._graph_params = None
-            ag.set_graph_params(gm.capture_sizes)
             self.oldop = torch_npu.npu_grouped_matmul
             self.cap = True
-            self.calls.clear()
             torch_npu.npu_grouped_matmul = self.call
             try:
-                original(*a, **kw)
-                torch.npu.synchronize(self.dev)
-                save("B")
-                expected = len(gm.graphs) * 39
-                assert self.calls[0] == self.calls[1] == expected and expected > 0, (self.calls, expected)
-                assert set(versions["A"][0]) == set(versions["B"][0])
+                for key in ("B", "P"):
+                    gm.graphs = {}
+                    gm._graphs_captured = False
+                    ag._graph_params = None
+                    ag.set_graph_params(gm.capture_sizes)
+                    self.calls.clear()
+                    self.capture_key = key
+                    original(*a, **kw)
+                    torch.npu.synchronize(self.dev)
+                    save(key)
+                    expected = len(gm.graphs) * (39 if key == "B" else 40)
+                    assert self.calls[0] == self.calls[1] == expected and expected > 0, (self.calls, expected)
+                    assert set(versions["A"][0]) == set(gm.graphs)
             finally:
                 torch_npu.npu_grouped_matmul = self.oldop
                 self.cap = False
+                self.capture_key = None
                 select("A")
             return result
 
         def replay(*a, **kw):
-            key = "A" if self.mode == "A" else "B"
+            key = self.graph_key()
             if key != self.current:
                 torch.npu.synchronize(self.dev)
                 select(key)
@@ -436,9 +466,9 @@ def install(m, runner):
     get_events = core._get_engram_external_events
 
     def per_graph_events(key, *, prime):
-        # Both graph variants have the same padded sizes. Each captured
+        # All graph variants have the same padded sizes. Each captured
         # wait must be paired with its own Engram producer event.
-        version = "B" if rt.cap or rt.mode in ("B", "C") else "A"
+        version = rt.graph_key()
         return get_events((version, key), prime=prime)
 
     core._get_engram_external_events = per_graph_events
@@ -468,7 +498,7 @@ def install(m, runner):
         assert pr.tuned and isinstance(pr.cache, elastic.Elastic)
         if rt.mode == "C":
             if rt.pool is None:
-                rt.pool = Pool(rt.bs, pr.cache.beta)
+                rt.pool = Pool(rt.bs, pr.cache.beta, rt.share_last)
             rt.reclaim()
 
     tail_probe.Probe.prefill = prefill

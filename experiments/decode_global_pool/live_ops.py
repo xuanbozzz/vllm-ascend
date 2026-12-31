@@ -4,6 +4,7 @@ import ctypes as ct
 import json
 import os
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -43,6 +44,8 @@ class Live:
         self.m = m
         self.capture_key = None
         self.share_last = False
+        self.split = False
+        self.pending = None
         self.cap = False
         self.current = "A"
         self.mode = "A"
@@ -147,6 +150,8 @@ class Live:
             if j == 0:
                 h, d, _, _ = self.maps[b]
                 d.copy_(h, non_blocking=True)
+        if j == 1 and self.capture_key == "D":
+            torch.npu._launch_host_func(torch.npu.current_stream(self.dev), self.wait_w2, self.ids[b])
         a = kw["x"][0]
         scale = kw["per_token_scale"][0]
         counts = kw["group_list"]
@@ -183,13 +188,38 @@ class Live:
             return self.capture_key
         if self.mode == "A":
             return "A"
-        return "P" if self.share_last else "B"
+        return "D" if self.split else ("P" if self.share_last else "B")
+
+    def wait_w2(self, idx):
+        # Runs on the parent stream after GMM1, before GMM2 reads either field.
+        try:
+            if not self.split or self.pending != idx:
+                raise RuntimeError(f"unpaired W2 fence {idx=} pending={self.pending}")
+            torch.npu.set_device(self.dev)
+            start = time.perf_counter_ns()
+            self.m.graph_load_stream.synchronize()
+            stats = self.v.probe.stats
+            stats["w2_wait_ns"] += time.perf_counter_ns() - start
+            stats["w2_done"] += 1
+            if self.verify:
+                b, selected, loaded = self.check_w2
+                self.verify_rows(b, selected, loaded, self.m.graph_load_stream)
+                self.check_w2 = None
+                if b is self.v.last:
+                    with (root / (self.v.probe.tag + ".fence")).open("a") as audit:
+                        print(stats["w2_issued"], stats["w2_done"], self.checked, stats["checked_buffer1"], file=audit)
+            self.pending = None
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
 
     def configure(self, tag):
         cfg = json.loads((root / "variant.json").read_text())
         self.v.global_only = self.mode == "C" and cfg["skip"]
         self.share_last = self.mode == "C" and cfg["share_last"]
+        self.split = self.share_last and cfg["split"]
         self.v.share_last = self.share_last
+        assert self.pending is None
         if self.pool is not None:
             assert self.pool.share_last == self.share_last
         self.once = cfg["once"]
@@ -318,6 +348,8 @@ class Live:
         assert replay and self.pool is not None and len(selected) <= 144
         if self.profile:
             t0 = time.perf_counter_ns()
+        if self.pending is not None:
+            raise RuntimeError("previous layer has unfinished W2")
         misses, mapping = self.pool.plan(self.ids[b], selected)
         if self.profile:
             t1 = time.perf_counter_ns()
@@ -325,6 +357,9 @@ class Live:
         if self.share_last:
             self.fp.owners[1] = None
         for k, size in enumerate(sizes):
+            if self.split and k == 2 and misses:
+                # Publish W13 and its scale before returning to the parent.
+                stream.synchronize()
             src, dst = self.sources[b][k], self.directory[k]
             for e, j in misses:
                 send(dst[j], src[e], size, 1, stream.npu_stream)
@@ -337,7 +372,10 @@ class Live:
             v[e] = j
         if self.profile:
             t3 = time.perf_counter_ns()
-        if misses:
+        if self.split:
+            self.pending = self.ids[b]
+            pr.stats["w2_issued"] += 1
+        elif misses:
             stream.synchronize()
         if self.profile:
             self.plan_ns = t1 - t0
@@ -345,7 +383,10 @@ class Live:
             self.wait_ns = time.perf_counter_ns() - t3
         if self.verify:
             loaded = [e for e, j in misses]
-            self.verify_rows(b, selected, loaded, stream)
+            if self.split:
+                self.check_w2 = b, selected, loaded
+            else:
+                self.verify_rows(b, selected, loaded, stream)
         pr.stats["global_hits"] += len(selected) - len(misses)
         pr.stats["global_active"] += len(selected)
         pr.stats["global_cache"] = len(self.pool.pos)
@@ -418,7 +459,7 @@ class Live:
             self.cap = True
             torch_npu.npu_grouped_matmul = self.call
             try:
-                for key in ("B", "P"):
+                for key in ("B", "P", "D"):
                     gm.graphs = {}
                     gm._graphs_captured = False
                     ag._graph_params = None

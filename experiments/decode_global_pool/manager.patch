@@ -1,0 +1,139 @@
+--- a/vllm_ascend/distributed/expert_transfer/expert_offload_manager.py
++++ b/vllm_ascend/distributed/expert_transfer/expert_offload_manager.py
+@@ -27,7 +27,17 @@
+     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+ ACL_MEMCPY_DEVICE_TO_HOST = 2
+-EXPERTS_PER_HOST_CHUNK = 32
++def _choose_chunk(n, sizes):
++    def cost(k):
++        return sum(1 << (k * size - 1).bit_length() for size in sizes) if k else 0
++
++    def score(k):
++        full, tail = divmod(n, k)
++        return full * cost(k) + cost(tail), full + bool(tail)
++
++    limit = max(1, min(n, (512 << 20) // max(sizes)))
++    return min(range(1, limit + 1), key=score)
++
+
+
+ class MXFPExpertAdapter:
+@@ -98,6 +108,10 @@
+             expert_weights = adapter.load_experts(self, (expert_id,), device)
+             # Loading only: complete format conversion before reading its storage.
+             torch.npu.current_stream(device).synchronize()
++            if expert_id == 0:
++                sizes = [int(torch_npu.get_storage_size(t)) * t.element_size() for t in expert_weights.values()]
++                chunk_rows = _choose_chunk(self.num_experts, sizes)
++                print(f"[chunk-start] experts={self.num_experts} rows={chunk_rows} sizes={sizes}", flush=True)
+             for name, tensor in expert_weights.items():
+                 # Include native padding in weights and packed scale storage.
+                 # A shifted pointer cannot copy the complete physical allocation.
+@@ -112,18 +126,8 @@
+                 if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
+                     raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
+                 if expert_id == 0:
+-                    # The host allocator rounds large pinned allocations up to a
+-                    # power of two. Splitting 288 experts into 32-expert chunks
+-                    # avoids reserving space for 512 experts in every GLM layer.
+-                    host_chunks = tuple(
+-                        torch.empty(
+-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
+-                            dtype=torch.uint8,
+-                            device="cpu",
+-                            pin_memory=True,
+-                        )
+-                        for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
+-                    )
++                    from p3_pin import chunks
++                    host_chunks = chunks(self.num_experts, expert_bytes, chunk_rows)
+                     prepared[name] = PreparedExpertTensor(
+                         data=host_chunks[0],
+                         expert_bytes=expert_bytes,
+@@ -146,6 +150,8 @@
+         self.prototypes = {name: tensor[:1].clone() for name, tensor in self.tensors.items()}
+         self.prepared = prepared
+         self.tensors.clear()
++        stats = torch.npu.memory.host_memory_stats()
++        print(f"[chunk-done] allocated={stats.get('allocated_bytes.current')} active={stats.get('active_bytes.current')}", flush=True)
+
+
+ class LayerOffloadBinding:
+@@ -288,9 +294,6 @@
+                 if len(selected) <= self.num_slots:
+                     # Route D2H fences the previous use of the pinned host map.
+                     slots, loads = self.plan_expert_loads(selected)
+-                    if loads and manager.vmm is not None:
+-                        # Eager admission can make a shared expert resident.
+-                        manager.vmm.invalidate_tail()
+                     self.load_resident(slots, loads)
+                     self.record_cache_stats(observed, previous, len(loads))
+                     return (
+@@ -330,6 +333,9 @@
+
+     def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
+         """Count unique actual experts; full-pool calls have separate accounting."""
++        probe = getattr(self.manager.vmm,"probe",None)
++        if probe is not None:
++            probe.record(self,observed,previous_residents,loads,full_pool)
+         if observed is None or self.cache_stats_log_interval == 0:
+             return
+         self.cache_calls += 1
+@@ -512,6 +518,18 @@
+         """Return full weights and the host expert loads submitted for this layer."""
+         self._join_streams(binding)
+         index = self.bindings.index(binding)
++        vmm=binding.manager.vmm
++        if index==0 and self.has_prefill and vmm is not None:
++            import os
++            path=os.path.join(os.environ["EXP_ROOT"],"case")
++            if os.path.isfile(path):
++                with open(path) as fp:
++                    tag=fp.read().strip()
++                if tag:
++                    if vmm.probe is None:
++                        from tail_probe import Probe
++                        vmm.probe=Probe(vmm)
++                    vmm.probe.prefill(tag)
+         slot = index % len(self.buffers)
+         host_loads = self._load(binding, slot)
+         following = index + 1
+@@ -527,9 +545,8 @@
+     def _load(self, binding, slot, *, stream=None) -> int:
+         if self.owners[slot] is binding:
+             return 0
+-        if slot == 0 and binding.manager.vmm is not None:
+-            # Prefill and prefetch both overwrite the shared VMM tail.
+-            binding.manager.vmm.invalidate_tail()
++        if slot==0 and getattr(binding.manager.vmm,"probe",None) is not None:
++            binding.manager.vmm.probe.clear()
+         resident_ids = set(binding.slot_to_expert)
+         host_loads = tuple(
+             (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids
+@@ -726,6 +743,8 @@
+     def run_fullgraph(self, replay_fn, *args, **kwargs):
+         # A prompt tail can replay a decode graph even when has_prefill is True.
+         self.full_pool.drain()
++        if getattr(self.vmm,"probe",None) is not None:
++            self.vmm.probe.replay(args[0] if args else kwargs.get("desc"))
+         self.full_pool.graph_residency_pending = True
+         return replay_fn(*args, **kwargs)
+
+@@ -828,6 +847,16 @@
+     expert_offload_manager = ExpertOffloadManager()
+     memory_allocated_before = torch.npu.memory_allocated(runner.device)
+     try:
++        import time, os, sys
++        here = os.environ['EXP_ROOT']
++        print("[P3] init entry",flush=True)
++        for _ in range(1800):
++            if os.path.isfile(os.path.join(here,"module.ready")): break
++            time.sleep(1)
++        else: raise RuntimeError("P3 extension not ready")
++        sys.path.insert(0,here)
++        import live_ops
++        live_ops.install(expert_offload_manager,runner)
+         expert_offload_manager.initialize(runner.model, runner=runner)
+     except BaseException:
+         if expert_offload_manager.vmm is not None:
